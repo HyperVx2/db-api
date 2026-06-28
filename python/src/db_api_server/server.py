@@ -142,22 +142,35 @@ def get_one(database=None, table=None, key=None):
 
 @APP.route("/api/<database>/rfid/users", methods=['GET'])
 def get_rfid_users(database=None):
-    """GET: /api/<database>/rfid/users -> list of user_id, rfid_uid, and type.
+    """GET: /api/<database>/rfid/users -> list RFID-enrolled users.
 
-    Returns a list of all users with their RFID UIDs from user_rfid table.
+    Returns all active/inactive users with RFID cards from users table.
 
     Response:
-    - 200: [{"user_id": str, "rfid_uid": str, "type": str}, ...]
+    - 200: [{"school_id": str, "rfid_uid": str, "user_type": str, ...}, ...]
     - 404: {status: 404, message: "Not Found"}
     """
     database = request.view_args['database']
 
-    sql = "SELECT user_id, rfid_uid, type FROM " + database + ".user_rfid"
+    sql = (
+        "SELECT school_id, rfid_uid, complete_name, user_type, is_active "
+        "FROM " + database + ".users "
+        "WHERE rfid_uid IS NOT NULL "
+        "ORDER BY school_id"
+    )
 
     rows = fetchall(sql)
 
     if rows:
-        result = [{"user_id": row[0], "rfid_uid": row[1], "type": row[2]} for row in rows]
+        result = []
+        for row in rows:
+            result.append({
+                "school_id": row[0],
+                "rfid_uid": row[1],
+                "complete_name": row[2],
+                "user_type": row[3],
+                "is_active": bool(row[4]),
+            })
         return jsonify(result), 200
 
     return jsonify(status=404, message="Not Found"), 404
@@ -167,21 +180,41 @@ def get_rfid_users(database=None):
 def get_user_by_rfid(database=None, rfidUID=None):
     """GET: /api/<database>/rfid/<rfidUID> -> user by RFID UID.
 
-    Returns the complete user record from user_rfid table by RFID UID.
+    Returns the normalized user record from users and profile tables.
 
     Response:
-    - 200: {"user_id": str, "rfid_uid": str, "type": str}
+    - 200: {"school_id": str, "rfid_uid": str, "user_type": str, ...}
     - 404: {status: 404, message: "Not Found"}
     """
     database = request.view_args['database']
     rfidUID = request.view_args['rfidUID']
 
-    sql = "SELECT user_id, rfid_uid, type FROM " + database + ".user_rfid WHERE rfid_uid=%s LIMIT 1"
+    sql = (
+        "SELECT u.school_id, u.rfid_uid, u.complete_name, u.user_type, u.is_active, "
+        "s.category, s.designation, b.grade_level, b.section, c.program, c.year_level "
+        "FROM " + database + ".users u "
+        "LEFT JOIN " + database + ".staff_profiles s ON u.school_id = s.school_id "
+        "LEFT JOIN " + database + ".basic_ed_student_profiles b ON u.school_id = b.school_id "
+        "LEFT JOIN " + database + ".college_student_profiles c ON u.school_id = c.school_id "
+        "WHERE u.rfid_uid=%s LIMIT 1"
+    )
 
     row = fetchone_params(sql, (rfidUID,))
 
     if row:
-        return jsonify({"user_id": row[0], "rfid_uid": row[1], "type": row[2]}), 200
+        return jsonify({
+            "school_id": row[0],
+            "rfid_uid": row[1],
+            "complete_name": row[2],
+            "user_type": row[3],
+            "is_active": bool(row[4]),
+            "staff_category": row[5],
+            "designation": row[6],
+            "grade_level": row[7],
+            "section": row[8],
+            "program": row[9],
+            "year_level": row[10],
+        }), 200
 
     return jsonify(status=404, message="Not Found"), 404
 
@@ -530,17 +563,16 @@ def get_google_user_photo(database=None, userKey=None):
 @APP.route("/api/<database>/attendance/log", methods=['POST'])
 def log_user_attendance(database=None):
     """POST: /api/<database>/attendance/log.
-    
-    Log user attendance/login.
-    
+
+    Process kiosk RFID tap using attendance stored procedure.
+
     Request Body (JSON):
     {
-        "userID": "string",
-        "primaryEmail": "string"
+        "rfidUID": "1111111111"
     }
-    
+
     Response:
-    - 201: {"status": 201, "message": "Attendance logged", "id": int}
+    - 201: {"status": 201, "message": "Attendance logged", ...tap payload}
     - 400: {"status": 400, "message": "Missing required fields"}
     - 500: {"status": 500, "message": error message}
     """
@@ -548,43 +580,41 @@ def log_user_attendance(database=None):
     
     if not request.is_json:
         return jsonify(status=400, message="Content-Type must be application/json"), 400
-    
+
     data = request.get_json()
-    
-    user_id = data.get('userID')
-    primary_email = data.get('primaryEmail')
-    
-    if not user_id or not primary_email:
-        return jsonify(status=400, 
-                      message="Missing required fields: userID and primaryEmail"), 400
+
+    rfid_uid = data.get('rfidUID') or data.get('rfid_uid')
+
+    if not rfid_uid:
+        return jsonify(status=400,
+                      message="Missing required field: rfidUID"), 400
+
+    if len(str(rfid_uid)) != 10 or not str(rfid_uid).isdigit():
+        return jsonify(status=400,
+                      message="rfidUID must be exactly 10 numeric digits"), 400
     
     try:
-        # Get current datetime
-        login_time = datetime.now()
-        
-        # Insert attendance record
         cnx = sql_connection()
-        cur = cnx.cursor(buffered=True)
-        
-        sql = (
-            "INSERT INTO " + database + ".user_attendance "
-            "(user_id, primary_email, login_time) VALUES (%s, %s, %s)"
-        )
-        
-        cur.execute(sql, (user_id, primary_email, login_time))
-        cnx.commit()
-        
-        attendance_id = cur.lastrowid
-        
+        cur = cnx.cursor(buffered=True, dictionary=True)
+
+        sql = "CALL " + database + ".sp_process_kiosk_tap(%s)"
+        cur.execute(sql, (str(rfid_uid),))
+        result = cur.fetchone()
+
         cur.close()
         cnx.close()
-        
+
+        if not result:
+            return jsonify(status=500, message="No response from attendance procedure"), 500
+
         return jsonify(status=201,
                       message="Attendance logged",
-                      id=attendance_id,
-                      loginTime=login_time.isoformat()), 201
-    
+                      attendance=result), 201
+
     except Exception as e:
+        # Stored procedure raises SQLSTATE 45000 for invalid/deactivated RFID.
+        if 'invalid or deactivated' in str(e).lower():
+            return jsonify(status=400, message=str(e)), 400
         return jsonify(status=500, message=str(e)), 500
 
 
